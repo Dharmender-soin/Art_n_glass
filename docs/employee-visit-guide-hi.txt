@@ -1,0 +1,11 @@
+ART N GLASS - EMPLOYEE GUIDE
+
+1. PLAN VISIT: Client/partner/showroom aur date select karke plan save karein. Planning sirf booking hai; isse visit attended nahi hoti.
+2. START DAY: Duty shuru hote hi Start Day karein. GPS aur internet on rakhein, app ko location permission dein.
+3. CHECK IN: Client/site/showroom par pahunchkar visit ka Check In dabayein. Isi samay arrival time aur actual location record hoti hai.
+4. MARK DONE: Meeting khatam hone par wahin se remarks ke saath Mark Done karein. Isse completion time aur actual location record hoti hai. Bina Check In ke Done karne par arrival missing dikhegi; Done ko arrival nahi maana jayega.
+5. END DAY: Duty khatam hone par End Day karein. Isse duty-end time/location record hogi aur tracking stop hogi.
+
+Agar GPS permission denied ya save error aaye toh location permission/internet check karke retry karein; success message aane par hi punch saved maana jaye.
+Recorded GPS se location points dikhte hain; points ke beech ka kaam ya inactivity automatically prove nahi hoti. Jo location record hi nahi hui, use baad mein recover nahi kar sakte.
+Official timing, grace period, mandatory Check In/exception approval aur late alerts client policy se confirm hone baaki hain. Is release mein missing punches flag hote hain; automatic Late marking nahi hai.

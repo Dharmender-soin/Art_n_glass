@@ -22,8 +22,13 @@ import { motion, AnimatePresence } from "framer-motion";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import type { Database } from "@/integrations/supabase/types";
 import { fetchAllRows } from "@/lib/fetchAllRows";
+import {
+  buildPunchDays, attendanceStartLocation, attendanceEndLocation, visitInLocation, visitOutLocation,
+  punchTime, punchGap, punchLocationHtml, escapePunchHtml,
+  type PunchAttendance, type PunchHistory, type PunchVisit, type RecordedLocation, type PunchDay,
+} from "@/lib/punchReport";
 
-type VisitWithRelations = Database["public"]["Tables"]["visits"]["Row"] & {
+type VisitWithRelations = Database["public"]["Tables"]["visits"]["Row"] & PunchVisit & {
   clients: { name: string; address?: string | null } | null;
   partners: { name: string; address?: string | null } | null;
 };
@@ -56,6 +61,45 @@ const safeFormatDate = (str: string | null | undefined, fmtStr: string = "dd MMM
     return "—";
   }
 };
+
+function PunchLocationView({ location }: { location: RecordedLocation }) {
+  return <div className="text-xs font-normal text-muted-foreground whitespace-normal break-words space-y-0.5">
+    <p>{location.address}</p>
+    {location.mapUrl && <p>{location.address !== location.coordinates && <span>GPS: {location.coordinates} · </span>}<a href={location.mapUrl} target="_blank" rel="noopener noreferrer" className="text-primary underline">Map</a></p>}
+    {location.accuracyM !== null && <p>GPS accuracy: ±{Math.round(location.accuracyM)} m</p>}
+  </div>;
+}
+
+function PunchDayEvidence({ day, visits }: { day: PunchDay; visits: VisitWithRelations[] }) {
+  const previous = day.previousLocation;
+  const punches = day.events.filter(event => event.kind !== "gps_sample");
+  const samples = day.events.length - punches.length;
+  return <div className="space-y-3 pt-2 text-xs">
+    <div className="grid gap-3 sm:grid-cols-2">
+      <div><p className="font-semibold">Day Start: {punchTime(day.attendance?.created_at)} IST</p><PunchLocationView location={attendanceStartLocation(day.attendance)} /></div>
+      <div><p className="font-semibold">Day End: {punchTime(day.attendance?.ended_at)} IST</p><PunchLocationView location={attendanceEndLocation(day.attendance)} /></div>
+      <div><p className="font-semibold">First recorded visit check-in: {punchTime(day.firstVisitIn?.time)} IST</p>
+        {day.firstVisitIn && <PunchLocationView location={day.firstVisitIn.location} />}
+        <p className="mt-1">Day Start → first visit check-in: {punchGap(day.startToFirstMinutes)}</p>
+      </div>
+      <div><p className="font-semibold">Previous known location before first visit check-in</p>
+        {previous ? <><p>{previous.event.label} · {punchTime(previous.event.time)} IST · {punchGap(previous.ageMinutes)} before check-in</p><PunchLocationView location={previous.event.location} /><p className="mt-1 text-muted-foreground">Activity between these recorded points is not established.</p></>
+          : <p className="text-muted-foreground">No earlier recorded location available{day.firstVisitIn ? "." : ": visit check-in is missing."}</p>}
+      </div>
+    </div>
+    {day.flags.length > 0 && <p className="rounded border border-amber-500/30 bg-amber-500/10 p-2 text-amber-800 dark:text-amber-300">{day.flags.join(" · ")}</p>}
+    <details className="rounded border border-border bg-background/50 p-2">
+      <summary className="cursor-pointer font-medium">Recorded punches ({punches.length}) · duty GPS samples ({samples})</summary>
+      <p className="my-2 text-muted-foreground">Recorded points only; missing intervals do not establish location, work or inactivity. GPS history is limited to the recorded duty window.</p>
+      <ol className="space-y-2">
+        {punches.map(event => <li key={event.key} className="border-l-2 border-primary/30 pl-2">
+          <p className="font-medium">{event.label} · {punchTime(event.time)} IST{event.visitId && ` · ${visitDisplayName(visits.find(visit => visit.id === event.visitId) || {})}`}</p>
+          <PunchLocationView location={event.location} />
+        </li>)}
+      </ol>
+    </details>
+  </div>;
+}
 
 class ReportsErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean; error: string }> {
   constructor(props: { children: React.ReactNode }) {
@@ -222,15 +266,15 @@ const Reports = () => {
     return { dsrFrom: from, dsrTo: to };
   }, [dsrFilterMode, dsrMonth, dsrYear, dsrCustomFrom, dsrCustomTo]);
 
-  const { data: dsrSourceVisits = [], isLoading: dsrLoading } = useQuery({
-    queryKey: ["dsr-visits", dsrEmployee, dsrFrom, dsrTo],
+  const { data: dsrSourceVisits = [], isLoading: dsrLoading, error: dsrVisitsError, refetch: refetchDsrVisits } = useQuery({
+    queryKey: ["dsr-visits", user?.id, dsrEmployee, dsrFrom, dsrTo],
     enabled: isManager && !!dsrEmployee,
     queryFn: async () => {
       return fetchAllRows<VisitWithRelations>((from, to) => supabase
         .from("visits")
         .select("*, clients(name, address), partners(name, address)")
         .eq("created_by", dsrEmployee)
-        .or(`and(visit_date.gte.${dsrFrom},visit_date.lte.${dsrTo}),and(done_at.gte.${dsrFrom}T00:00:00+05:30,done_at.lt.${new Date(Date.parse(dsrTo+'T00:00:00+05:30')+86400000).toISOString()})`)
+        .or(`and(visit_date.gte.${dsrFrom},visit_date.lte.${dsrTo}),and(done_at.gte.${dsrFrom}T00:00:00+05:30,done_at.lt.${new Date(Date.parse(dsrTo+'T00:00:00+05:30')+86400000).toISOString()}),and(check_in_at.gte.${dsrFrom}T00:00:00+05:30,check_in_at.lt.${new Date(Date.parse(dsrTo+'T00:00:00+05:30')+86400000).toISOString()})`)
         .order("visit_date", { ascending: true })
         .order("created_at", { ascending: true })
         .range(from, to) as any);
@@ -238,21 +282,33 @@ const Reports = () => {
   });
 
   const dsrVisits = useMemo(()=>dsrRows(dsrSourceVisits,dsrFrom,dsrTo,dsrIncludePlanned),[dsrSourceVisits,dsrFrom,dsrTo,dsrIncludePlanned]);
-  const {data: dsrAttendance = []} = useQuery({queryKey:['dsr-attendance',dsrEmployee,dsrFrom,dsrTo],enabled:isManager&&!!dsrEmployee,
-    queryFn:()=>fetchAllRows<{date:string;created_at:string;ended_at:string|null}>((from,to)=>supabase.from('daily_attendance').select('date,created_at,ended_at').eq('user_id',dsrEmployee).gte('date',dsrFrom).lte('date',dsrTo).order('date').range(from,to) as any)});
-  const dsrAttendanceMap = new Map(dsrAttendance.map(day=>[day.date,day]));
+  const {data: dsrAttendance = [], isLoading: dsrAttendanceLoading, error: dsrAttendanceError, refetch: refetchDsrAttendance} = useQuery({
+    queryKey:['dsr-attendance',user?.id,dsrEmployee,dsrFrom,dsrTo],enabled:isManager&&!!dsrEmployee,
+    queryFn:()=>fetchAllRows<PunchAttendance>((from,to)=>supabase.from('daily_attendance').select('*').eq('user_id',dsrEmployee).gte('date',dsrFrom).lte('date',dsrTo).order('date').range(from,to) as any)});
+  const dsrHistoryQuery = useQuery({
+    queryKey: ['dsr-punch-history', user?.id, dsrEmployee, dsrFrom, dsrTo],
+    enabled: isManager && !!dsrEmployee && activeTab === 'dsr',
+    queryFn: () => fetchAllRows<PunchHistory>((from, to) => supabase.from('location_history').select('*')
+      .eq('user_id', dsrEmployee).gte('timestamp', `${dsrFrom}T00:00:00+05:30`)
+      .lt('timestamp', new Date(Date.parse(`${dsrTo}T00:00:00+05:30`) + 86400000).toISOString())
+      .order('timestamp').order('id').range(from, to) as any),
+  });
   const dsrEmployeeName = employeeName(executivesList.find(e => e.user_id === dsrEmployee)?.full_name) || "";
+  const dsrPunchDays = useMemo(() => buildPunchDays({ employeeId: dsrEmployee, visibleVisits: dsrVisits,
+    sourceVisits: dsrSourceVisits, attendance: dsrAttendance, history: dsrHistoryQuery.data || [], from: dsrFrom, to: dsrTo }),
+    [dsrEmployee, dsrVisits, dsrSourceVisits, dsrAttendance, dsrHistoryQuery.data, dsrFrom, dsrTo]);
+  const dsrPunchMap = new Map(dsrPunchDays.map(day => [day.date, day]));
 
   // Group DSR visits by date
   const dsrByDate = useMemo(() => {
-    const map = new Map<string, typeof dsrVisits>();
+    const map = new Map<string, typeof dsrVisits>(dsrPunchDays.map(day => [day.date, []]));
     dsrVisits.forEach(v => {
       const d = dsrActivityDate(v);
       if (!map.has(d)) map.set(d, []);
       map.get(d)!.push(v);
     });
-    return map;
-  }, [dsrVisits]);
+    return new Map([...map.entries()].sort(([a], [b]) => a.localeCompare(b)));
+  }, [dsrVisits, dsrPunchDays]);
 
   const {planned:dsrTotalPlanned,done:dsrTotalDone,rate:dsrSuccessRate}=dsrPlanTotals(dsrSourceVisits,dsrFrom,dsrTo);
 
@@ -265,15 +321,17 @@ const Reports = () => {
                      : dsrFilterMode === "custom" ? `${format(parseISO(dsrFrom), "dd-MMM-yyyy")} TO ${format(parseISO(dsrTo), "dd-MMM-yyyy")}`
                      : `${MONTHS[dsrMonth].toUpperCase()} ${dsrYear}`;
     const generatedAt = format(new Date(), "dd-MMM-yyyy, hh:mm a");
+    const esc = escapePunchHtml;
 
     const daysHtml = Array.from(dsrByDate.entries()).map(([date, dayVisits]) => {
       const plannedCount = dsrSourceVisits.filter(v=>v.visit_date===date&&isCountedVisit(v)).length;
       const doneCount = dayVisits.filter((v: VisitWithRelations) => v.status === "done").length;
       const dateLabel = format(parseISO(date), "EEEE, dd MMM yyyy");
+      const punchDay = dsrPunchMap.get(date)!;
 
       const dayKm = conveyanceRecords
         .filter((r) => r.user_id === dsrEmployee && r.date === date)
-        .reduce((sum, r) => sum + (r.distance_km || 0), 0);
+        .reduce((sum, r) => sum + (Number(r.distance_km) || 0), 0);
 
       const rowsHtml = dayVisits.map((v: VisitWithRelations, idx: number) => {
         const name = visitDisplayName(v);
@@ -283,67 +341,77 @@ const Reports = () => {
         const type = v.visit_with_type || "solo";
         const planningDate = v.created_at ? format(parseISO(v.created_at), "dd-MMM-yyyy") : format(parseISO(v.visit_date), "dd-MMM-yyyy");
         const statusColor = v.status === "done" ? "#16a34a" : v.status === "cancelled" ? "#dc2626" : "#d97706";
-        const statusLabel = v.status === "done" ? "\u2713 Done" : v.status === "cancelled" ? "\u2717 Cancelled" : "\u23f3 Planned";
-        const startTime = v.check_in_at ? format(parseISO(v.check_in_at), "hh:mm a") : "Not checked in";
-        const endTime = (v.done_at && v.status === "done") ? format(parseISO(v.done_at), "hh:mm a") : null;
+        const statusLabel = v.status === "done" ? "\u2713 Done" : v.status === "cancelled" ? "\u2717 Cancelled" : v.status === "in_progress" ? "In Progress" : "\u23f3 Planned";
         return `<tr style="border-bottom:1px solid #e5e7eb;">
           <td style="padding:5px 7px;border:1px solid #e5e7eb;color:#888;font-size:10px;">${idx + 1}</td>
-          <td style="padding:5px 7px;border:1px solid #e5e7eb;font-size:10px;color:#374151;white-space:nowrap;">${planningDate}</td>
-          <td style="padding:5px 7px;border:1px solid #e5e7eb;"><strong style="font-size:11px;">${name}</strong><br/><span style="font-size:9px;color:#888;text-transform:capitalize;">${type}</span></td>
-          <td style="padding:5px 7px;border:1px solid #e5e7eb;font-size:10px;color:#555;">${addr}</td>
-          <td style="padding:5px 7px;border:1px solid #e5e7eb;font-size:10px;">${purpose}</td>
+          <td style="padding:5px 7px;border:1px solid #e5e7eb;font-size:10px;color:#374151;white-space:nowrap;">${esc(planningDate)}</td>
+          <td style="padding:5px 7px;border:1px solid #e5e7eb;"><strong style="font-size:11px;">${esc(name)}</strong><br/><span style="font-size:9px;color:#888;text-transform:capitalize;">${esc(type)}</span></td>
+          <td style="padding:5px 7px;border:1px solid #e5e7eb;font-size:10px;color:#555;">${esc(addr)}</td>
+          <td style="padding:5px 7px;border:1px solid #e5e7eb;font-size:10px;">${esc(purpose)}</td>
           <td style="padding:5px 7px;border:1px solid #e5e7eb;"><span style="font-size:10px;font-weight:bold;color:${statusColor};">${statusLabel}</span></td>
-          <td style="padding:5px 7px;border:1px solid #e5e7eb;font-size:10px;white-space:nowrap;">
-            <span style="font-weight:600;color:#111;">${startTime}</span>
-            ${endTime ? `<br/><span style="color:#d97706;font-size:9px;font-weight:500;">Done: ${endTime}</span>` : ""}
+          <td style="padding:5px 7px;border:1px solid #e5e7eb;font-size:10px;">
+            <strong>${esc(punchTime(v.check_in_at))} IST</strong><br/>${punchLocationHtml(visitInLocation(v))}
           </td>
-          <td style="padding:5px 7px;border:1px solid #e5e7eb;font-size:10px;color:#555;">${remarks}</td>
+          <td style="padding:5px 7px;border:1px solid #e5e7eb;font-size:10px;">
+            ${v.status === 'done' ? `<strong>${esc(punchTime(v.done_at))} IST</strong><br/>${punchLocationHtml(visitOutLocation(v))}` : 'Not completed'}
+          </td>
+          <td style="padding:5px 7px;border:1px solid #e5e7eb;font-size:10px;color:#555;">${esc(remarks)}</td>
         </tr>`;
       }).join("");
 
       // Day-level start/end time
-      const dayStartTime = safeFormatTime(dsrAttendanceMap.get(date)?.created_at);
-      const dayEndTime = safeFormatTime(dsrAttendanceMap.get(date)?.ended_at);
+      const dayStartTime = punchTime(punchDay.attendance?.created_at);
+      const dayEndTime = punchTime(punchDay.attendance?.ended_at);
+      const previous = punchDay.previousLocation;
 
       return `<div style="border:1px solid #d1d5db;margin-bottom:12px;page-break-inside:avoid;">
         <div style="background:#f3f4f6;padding:7px 12px;border-bottom:1px solid #d1d5db;">
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <div><strong style="font-size:12px;">${dateLabel}</strong><span style="font-size:10px;color:#6b7280;margin-left:8px;">${plannedCount} planned \u2022 ${doneCount} done</span></div>
+            <div><strong style="font-size:12px;">${esc(dateLabel)}</strong><span style="font-size:10px;color:#6b7280;margin-left:8px;">${plannedCount} planned \u2022 ${doneCount} done</span></div>
             <div style="text-align:right;">
               <span style="font-size:10px;font-weight:bold;color:#16a34a;margin-right:10px;">${doneCount} completed</span>
               <span style="font-size:10px;font-weight:bold;color:#2563eb;background:#dbeafe;padding:2px 6px;border-radius:4px;">🚗 ${dayKm.toFixed(1)} KM</span>
             </div>
           </div>
-          <div style="margin-top:4px;font-size:10px;color:#374151;">
-            <span style="margin-right:14px;">\uD83D\uDD35 <strong>Day Start:</strong> <span style="color:#166534;font-weight:600;">${dayStartTime}</span></span>
-            <span>\uD83D\uDD34 <strong>Day End:</strong> <span style="color:#b45309;font-weight:600;">${dayEndTime}</span></span>
+          <div style="margin-top:6px;font-size:10px;color:#374151;display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <div><strong>Day Start: ${esc(dayStartTime)} IST</strong><br/>${punchLocationHtml(attendanceStartLocation(punchDay.attendance))}</div>
+            <div><strong>Day End: ${esc(dayEndTime)} IST</strong><br/>${punchLocationHtml(attendanceEndLocation(punchDay.attendance))}</div>
+            <div><strong>First recorded visit check-in: ${esc(punchTime(punchDay.firstVisitIn?.time))} IST</strong><br/>
+              ${punchDay.firstVisitIn ? punchLocationHtml(punchDay.firstVisitIn.location) + '<br/>' : ''}Day Start → first visit check-in: ${esc(punchGap(punchDay.startToFirstMinutes))}</div>
+            <div><strong>Previous known location before first visit check-in</strong><br/>
+              ${previous ? `${esc(previous.event.label)} · ${esc(punchTime(previous.event.time))} IST · ${esc(punchGap(previous.ageMinutes))} before check-in<br/>${punchLocationHtml(previous.event.location)}<br/>Activity between these recorded points is not established.` : 'No earlier recorded location available.'}</div>
           </div>
+          ${punchDay.flags.length ? `<p style="font-size:10px;color:#92400e;">${esc(punchDay.flags.join(' · '))}</p>` : ''}
+          <p style="font-size:9px;color:#6b7280;">Recorded duty GPS samples: ${punchDay.events.filter(event => event.kind === 'gps_sample').length}. Recorded points do not establish activity between samples.</p>
         </div>
         <table style="width:100%;border-collapse:collapse;font-size:11px;">
           <thead><tr style="background:#f9fafb;">
             <th style="padding:5px 7px;border:1px solid #e5e7eb;text-align:left;font-size:10px;width:28px;">#</th>
             <th style="padding:5px 7px;border:1px solid #e5e7eb;text-align:left;font-size:10px;">Planning Date</th>
             <th style="padding:5px 7px;border:1px solid #e5e7eb;text-align:left;font-size:10px;">Customer / Partner</th>
-            <th style="padding:5px 7px;border:1px solid #e5e7eb;text-align:left;font-size:10px;">Address</th>
+            <th style="padding:5px 7px;border:1px solid #e5e7eb;text-align:left;font-size:10px;">Planned Address</th>
             <th style="padding:5px 7px;border:1px solid #e5e7eb;text-align:left;font-size:10px;">Purpose</th>
             <th style="padding:5px 7px;border:1px solid #e5e7eb;text-align:left;font-size:10px;">Status</th>
-            <th style="padding:5px 7px;border:1px solid #e5e7eb;text-align:left;font-size:10px;white-space:nowrap;">Time</th>
+            <th style="padding:5px 7px;border:1px solid #e5e7eb;text-align:left;font-size:10px;">Visit In · Actual Location</th>
+            <th style="padding:5px 7px;border:1px solid #e5e7eb;text-align:left;font-size:10px;">Visit Out / Completed · Actual Location</th>
             <th style="padding:5px 7px;border:1px solid #e5e7eb;text-align:left;font-size:10px;">Remarks</th>
           </tr></thead>
-          <tbody>${rowsHtml}</tbody>
+          <tbody>${rowsHtml || '<tr><td colspan="9" style="padding:10px;">No completed visits in this day’s table. Recorded attendance and punches are shown above.</td></tr>'}</tbody>
         </table>
       </div>`;
     }).join("");
 
     const html = `<!DOCTYPE html><html><head><meta charset="UTF-8"/>
-    <title>DSR \u2014 ${dsrEmployeeName} \u2014 ${monthLabel}</title>
-    <style>*{box-sizing:border-box;}body{font-family:Arial,sans-serif;margin:0;padding:18px 20px;color:#111;background:#fff;}@media print{body{padding:10px 14px;}@page{margin:10mm;}}</style>
+    <title>DSR \u2014 ${esc(dsrEmployeeName)} \u2014 ${esc(monthLabel)}</title>
+    <style>*{box-sizing:border-box;}body{font-family:Arial,sans-serif;margin:0;padding:18px 20px;color:#111;background:#fff;}table{table-layout:fixed;}th,td{overflow-wrap:anywhere;word-break:normal;}a{color:#1d4ed8;}@media print{body{padding:0;}@page{size:A4 landscape;margin:10mm;}}</style>
     </head><body>
     <div style="text-align:center;border-bottom:2px solid #222;padding-bottom:10px;margin-bottom:18px;">
-      <h1 style="margin:0;font-size:18px;font-weight:bold;">DAILY VISIT REPORT \u2014 ${monthLabel}</h1>
-      <p style="margin:4px 0 0;font-size:11px;"><strong>Employee:</strong> ${dsrEmployeeName} &nbsp;|&nbsp; <strong>Generated:</strong> ${generatedAt}</p>
+      <h1 style="margin:0;font-size:18px;font-weight:bold;">DAILY VISIT REPORT \u2014 ${esc(monthLabel)}</h1>
+      <p style="margin:4px 0 0;font-size:11px;"><strong>Employee:</strong> ${esc(dsrEmployeeName)} &nbsp;|&nbsp; <strong>Generated:</strong> ${esc(generatedAt)}</p>
       <p style="margin:3px 0 0;font-size:11px;">Planned: <strong>${dsrTotalPlanned}</strong> &nbsp;|&nbsp; Done: <strong>${dsrTotalDone}</strong> &nbsp;|&nbsp; Plan Completion: <strong>${dsrSuccessRate}%</strong></p>
     </div>
+    <p style="font-size:10px;">Punch times are IST. Planned addresses are separate from recorded GPS locations. Missing punches and unrecorded intervals do not establish arrival, work or inactivity.</p>
+    ${dsrHistoryQuery.isError ? '<p style="font-size:10px;color:#92400e;">GPS history could not be loaded; previous-location evidence may be incomplete.</p>' : ''}
     ${daysHtml}
     </body></html>`;
 
@@ -552,7 +620,7 @@ const Reports = () => {
                   <div className="space-y-1.5">
                     <Label className="text-[10px] uppercase text-muted-foreground font-bold tracking-wider">Employee</Label>
                     <Select value={dsrEmployee} onValueChange={setDsrEmployee}>
-                      <SelectTrigger className="w-[200px] h-9">
+                      <SelectTrigger aria-label="DSR Employee" className="w-[200px] h-9">
                         <SelectValue placeholder="Select Employee" />
                       </SelectTrigger>
                       <SelectContent>
@@ -615,7 +683,7 @@ const Reports = () => {
                     </>
                   )}
                   {dsrEmployee && (
-                    <Button onClick={printDSR} variant="outline" size="sm" className="h-9 gap-2 ml-auto print:hidden">
+                    <Button onClick={printDSR} disabled={dsrLoading || dsrAttendanceLoading || dsrHistoryQuery.isFetching || !!dsrVisitsError || !!dsrAttendanceError} variant="outline" size="sm" className="h-9 gap-2 ml-auto print:hidden">
                       <Printer className="h-4 w-4" />
                       Print / Save PDF
                     </Button>
@@ -625,7 +693,9 @@ const Reports = () => {
             </Card>
 
             {/* DSR Summary - hidden on print */}
-            <div className="space-y-1 print:hidden"><label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={dsrIncludePlanned} onChange={event=>setDsrIncludePlanned(event.target.checked)}/>Include pending plans in the table</label><p className="text-xs text-muted-foreground">Actual DSR shows completed visits on their completion date (IST). Planning alone does not count as a completed visit. Older completed records without a completion timestamp retain their recorded visit date.</p></div>
+            <div className="space-y-1 print:hidden"><label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={dsrIncludePlanned} onChange={event=>setDsrIncludePlanned(event.target.checked)}/>Include pending plans in the table</label><p className="text-xs text-muted-foreground">Actual DSR shows completed visits on their completion date (IST). Planning alone does not count as a completed visit. Older completed records without a completion timestamp retain their recorded visit date. First visit check-in and recorded punches include visits still in progress.</p><p className="text-xs text-muted-foreground">All punch times are IST. Planned addresses are separate from recorded GPS locations. Missing intervals do not establish arrival, work or inactivity.</p></div>
+            {dsrEmployee && dsrHistoryQuery.isFetching && <p role="status" className="text-xs text-muted-foreground">Loading recorded GPS history… Previous-location evidence is still loading.</p>}
+            {dsrEmployee && dsrHistoryQuery.isError && <div role="alert" className="rounded border border-amber-500/30 p-3 text-sm"><p>GPS history could not be loaded. Punch records are shown; previous-location evidence may be incomplete.</p><Button size="sm" variant="outline" className="mt-2" onClick={() => dsrHistoryQuery.refetch()}>Retry GPS history</Button></div>}
             {dsrEmployee && !dsrLoading && (
               <div className="grid grid-cols-3 gap-4 print:hidden">
                 {[
@@ -653,17 +723,19 @@ const Reports = () => {
                 </div>
                 <p className="text-muted-foreground font-medium">Select an employee to generate their DSR</p>
               </div>
-            ) : dsrLoading ? (
+            ) : dsrVisitsError || dsrAttendanceError ? (
+              <div role="alert" className="rounded border border-destructive/30 p-4 text-sm"><p>Attendance or visit punches could not be loaded. Retry before assessing missing punches.</p><Button variant="outline" size="sm" className="mt-2" onClick={() => { refetchDsrVisits(); refetchDsrAttendance(); }}>Retry punch records</Button></div>
+            ) : dsrLoading || dsrAttendanceLoading ? (
               <div className="flex items-center justify-center py-16">
                 <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
               </div>
-            ) : dsrVisits.length === 0 ? (
+            ) : dsrByDate.size === 0 ? (
               <div className="flex flex-col items-center justify-center py-20 text-center space-y-3">
                 <div className="w-16 h-16 rounded-full bg-muted flex items-center justify-center">
                   <CalendarCheck className="h-7 w-7 text-muted-foreground" />
                 </div>
                 <p className="text-muted-foreground font-medium">
-                  No visits found for {dsrEmployeeName} in {
+                  No attendance or recorded visit activity found for {dsrEmployeeName} in {
                     dsrFilterMode === "weekly" ? "Last 7 Days"
                     : dsrFilterMode === "15_days" ? "Last 15 Days"
                     : dsrFilterMode === "custom" ? `${format(parseISO(dsrFrom), "dd MMM yyyy")} - ${format(parseISO(dsrTo), "dd MMM yyyy")}`
@@ -711,36 +783,19 @@ const Reports = () => {
                               {done.length} completed
                             </span>
                           </div>
-                          {/* Day-level start/end time */}
-                          {(() => {
-                            const dayStart = safeFormatTime(dsrAttendanceMap.get(date)?.created_at);
-                            const dayEnd = safeFormatTime(dsrAttendanceMap.get(date)?.ended_at);
-                            return (
-                              <div className="flex items-center gap-4 text-[11px] pl-10 print:pl-0">
-                                <span className="flex items-center gap-1">
-                                  <span className="w-2 h-2 rounded-full bg-green-500 inline-block" />
-                                  <span className="text-muted-foreground">Day Start:</span>
-                                  <span className="font-semibold text-green-600">{dayStart}</span>
-                                </span>
-                                <span className="flex items-center gap-1">
-                                  <span className="w-2 h-2 rounded-full bg-amber-500 inline-block" />
-                                  <span className="text-muted-foreground">Day End:</span>
-                                  <span className="font-semibold text-amber-600">{dayEnd}</span>
-                                </span>
-                              </div>
-                            );
-                          })()}
+                          <PunchDayEvidence day={dsrPunchMap.get(date)!} visits={dsrSourceVisits} />
                         </div>
-                        <div className="p-0">
+                        <div className="p-0 overflow-x-auto">
                           <table className="w-full border-collapse text-xs">
                             <thead>
                               <tr className="bg-muted/20">
                                 <th className="text-[11px] py-2 px-3 text-left font-semibold border-b w-[28px]">#</th>
                                 <th className="text-[11px] py-2 px-3 text-left font-semibold border-b">Customer / Partner</th>
-                                <th className="text-[11px] py-2 px-3 text-left font-semibold border-b">Address</th>
+                                <th className="text-[11px] py-2 px-3 text-left font-semibold border-b">Planned Address</th>
                                 <th className="text-[11px] py-2 px-3 text-left font-semibold border-b">Purpose</th>
                                 <th className="text-[11px] py-2 px-3 text-left font-semibold border-b">Status</th>
-                                <th className="text-[11px] py-2 px-3 text-left font-semibold border-b">Time</th>
+                                <th className="text-[11px] py-2 px-3 text-left font-semibold border-b">Visit In · Actual Location</th>
+                                <th className="text-[11px] py-2 px-3 text-left font-semibold border-b">Visit Out / Completed · Actual Location</th>
                                 <th className="text-[11px] py-2 px-3 text-left font-semibold border-b">Remarks</th>
                               </tr>
                             </thead>
@@ -749,9 +804,7 @@ const Reports = () => {
                                 const name = visitDisplayName(v);
                                 const addr = v.address || v.clients?.address || v.partners?.address || "—";
                                 const statusClass = v.status === "done" ? "dsr-status-done" : v.status === "cancelled" ? "dsr-status-cancelled" : "dsr-status-planned";
-                                const statusLabel = v.status === "done" ? "✓ Done" : v.status === "cancelled" ? "✗ Cancelled" : "⏳ Planned";
-                                const startTime = v.check_in_at ? safeFormatTime(v.check_in_at, "hh:mm a") : 'Not checked in';
-                                const endTime = (v.done_at && v.status === "done") ? safeFormatTime(v.done_at, "hh:mm a") : null;
+                                const statusLabel = v.status === "done" ? "✓ Done" : v.status === "cancelled" ? "✗ Cancelled" : v.status === "in_progress" ? "In Progress" : "⏳ Planned";
                                 return (
                                   <tr key={v.id} className="border-b hover:bg-muted/10">
                                     <td className="text-[11px] py-2 px-3 text-muted-foreground font-mono">{idx + 1}</td>
@@ -764,15 +817,18 @@ const Reports = () => {
                                     <td className="py-2 px-3">
                                       <span className={`text-[10px] font-bold ${statusClass}`}>{statusLabel}</span>
                                     </td>
-                                    <td className="py-2 px-3 whitespace-nowrap text-xs text-muted-foreground">
-                                      <span className="font-semibold text-foreground">Check-in: {startTime}</span>
-                                      {v.status==='done'&&!v.done_at&&<span className="block text-[10px]">Completion time not recorded</span>}
-                                      {endTime && <span className="block text-[10px] text-amber-500 font-medium">Done: {endTime}</span>}
+                                    <td className="py-2 px-3 min-w-[180px] text-xs">
+                                      <p className="font-semibold">{punchTime(v.check_in_at)} IST</p>
+                                      <PunchLocationView location={visitInLocation(v)} />
+                                    </td>
+                                    <td className="py-2 px-3 min-w-[180px] text-xs">
+                                      {v.status === 'done' ? <><p className="font-semibold">{punchTime(v.done_at)} IST</p><PunchLocationView location={visitOutLocation(v)} /></> : <p className="text-muted-foreground">Not completed</p>}
                                     </td>
                                     <td className="text-xs text-muted-foreground py-2 px-3 max-w-[160px]">{v.remarks || "—"}</td>
                                   </tr>
                                 );
                               })}
+                              {dayVisits.length === 0 && <tr><td colSpan={8} className="p-4 text-sm text-muted-foreground">No completed visits in this day’s table. Recorded attendance and punches are shown above.</td></tr>}
                             </tbody>
                           </table>
                         </div>

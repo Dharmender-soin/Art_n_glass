@@ -22,6 +22,9 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { RaceCountdown } from "@/components/dashboard/ChampionBanner";
 
 import { calculateConveyanceDistance } from "@/lib/calculateConveyanceDistance";
+import { freshPunchPosition } from "@/lib/punchLocation";
+import { startAttendancePunch, endAttendancePunch } from "@/lib/attendancePunch";
+import { resolveVisitAddress } from "@/lib/visitLocation";
 
 type Visit = Omit<Database["public"]["Tables"]["visits"]["Row"], "status"> & {
     status: "planned" | "in_progress" | "done" | "cancelled";
@@ -316,15 +319,9 @@ export const ExecutiveHome = () => {
         if (!user) return;
         setIsCheckingIn(true);
         try {
-            const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
-                navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 15000, enableHighAccuracy: true });
-            });
-            const { error } = await supabase.from("daily_attendance").insert({
-                user_id: user.id,
-                date: dateStr,
-                check_in_lat: pos.coords.latitude,
-                check_in_lng: pos.coords.longitude,
-            });
+            const pos = await freshPunchPosition();
+            const address = await resolveVisitAddress(pos.coords.latitude, pos.coords.longitude);
+            const { error } = await startAttendancePunch(user.id, dateStr, pos, address);
             if (error) throw error;
             toast.success("Checked in successfully! Have a great day.");
             refetchAttendance();
@@ -339,14 +336,13 @@ export const ExecutiveHome = () => {
         if (!user) return;
         setIsEndingDay(true);
         try {
-            const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
-                navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 15000, enableHighAccuracy: true });
-            });
+            const pos = await freshPunchPosition();
             const gpsLat = pos.coords.latitude;
             const gpsLng = pos.coords.longitude;
+            const address = await resolveVisitAddress(gpsLat, gpsLng);
             const endAt = new Date().toISOString();
             const saveDayEnd = async () => {
-                const { error } = await supabase.rpc("end_attendance_day", { p_date: dateStr, p_lat: gpsLat, p_lng: gpsLng });
+                const { error } = await endAttendancePunch(dateStr, pos, address);
                 if (error) throw error;
                 await refetchAttendance();
             };

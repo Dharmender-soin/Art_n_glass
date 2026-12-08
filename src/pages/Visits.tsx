@@ -1,7 +1,11 @@
 import { employeeName } from "@/lib/employeeDisplay";
 import { VisitPurposeEditor } from "@/components/VisitPurposeEditor";
-import { sharedOwnerFilter } from "@/lib/sharedOwnerScope";
+import { getTeamOwnerIds, sharedOwnerFilter } from "@/lib/sharedOwnerScope";
+import { matchesRecordSearch, matchesRecordScope, type RecordScope } from "@/lib/recordSearch";
+import { RecordScopeFilter } from "@/components/RecordScopeFilter";
+import { loadEmployeeNames, unavailableEmployeeName } from "@/lib/employeeNames";
 import { resolveVisitAddress } from "@/lib/visitLocation";
+import { freshPunchPosition, punchAccuracy, withPunchMetadataFallback } from "@/lib/punchLocation";
 import { useState, useEffect, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
@@ -14,7 +18,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogDescription } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import { Plus, CalendarCheck, MapPin, Camera, Loader2, ChevronDown, ChevronRight, Search, UserCircle, Clock, Users } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -35,7 +39,15 @@ type VisitStatus = Database["public"]["Enums"]["visit_status"];
 type VisitWithType = Database["public"]["Enums"]["visit_with_type"];
 
 // Local types for Supabase joined/extended rows
-type UserIdRow = { user_id: string };
+type VisitEntity = {
+  id: string;
+  name: string;
+  address?: string | null;
+  city?: string | null;
+  mobile?: string | null;
+  created_by?: string;
+  secondary_owner_id?: string | null;
+};
 type VisitRow = Database["public"]["Tables"]["visits"]["Row"] & {
   clients?: { name: string; address: string } | null;
   partners?: { name: string; address: string } | null;
@@ -93,6 +105,10 @@ const Visits = () => {
   const [search, setSearch] = useState("");
   const [entitySearch, setEntitySearch] = useState("");
   const [entityPickerOpen, setEntityPickerOpen] = useState(false);
+  const [recordScope, setRecordScope] = useState<RecordScope>("all");
+  const [planningSelectionError, setPlanningSelectionError] = useState("");
+  const canFilterTeam = ["manager", "tl", "admin", "md"].includes(role || "");
+  const effectiveShowrooms = [...new Set([...showroomIds, ...(showroomId ? [showroomId] : [])])];
   const [gpsLoading, setGpsLoading] = useState(false);
   const [gpsError, setGpsError] = useState("");
   const todayStr = format(new Date(), "yyyy-MM-dd");
@@ -140,22 +156,6 @@ const Visits = () => {
   });
 
   const { data: purposes = [] } = usePurposes(form.visit_with_type);
-
-  // ── Auto-fill from URL params (e.g. from Pending Partners widget) ──────
-  useEffect(() => {
-    const partnerId = searchParams.get("partner_id");
-    const vwt = searchParams.get("visit_with_type");
-    if (partnerId && vwt === "partner") {
-      setForm(prev => ({
-        ...prev,
-        visit_with_type: "partner",
-        partner_id: partnerId,
-      }));
-      setDialogOpen(true);
-      // Clear params so page refresh doesn't re-open
-      setSearchParams({}, { replace: true });
-    }
-  }, [searchParams]);
 
   const { data: visits = [], isLoading } = useQuery({
     queryKey: ["visits", user?.id, role],
@@ -229,58 +229,38 @@ const Visits = () => {
     return byVisitId;
   }, [visits]);
 
-  const { data: clients = [] } = useQuery({
-    queryKey: ["clients-list", user?.id, role],
-    queryFn: async () => {
-      let q = supabase.from("clients").select("id, name, address, city");
+  const loadVisitEntities = async (table: "clients" | "partners") => {
+    const ownerIds = await getTeamOwnerIds(user!.id, role, effectiveShowrooms);
+    let query = supabase.from(table).select("id, name, address, city, mobile, created_by, secondary_owner_id");
+    if (role === "executive") {
+      query = query.or(await sharedOwnerFilter([user!.id, ...(reportsTo ? [reportsTo] : [])], user!.id, table === "clients"));
+    } else if (ownerIds) {
+      query = query.or(await sharedOwnerFilter(ownerIds, user!.id, table === "clients"));
+    }
+    return fetchAllRows<VisitEntity>((from, to) => query.order("name").order("id").range(from, to));
+  };
 
-      if (role === "executive" && user) {
-        const ids = [user.id, ...(reportsTo ? [reportsTo] : [])];
-        q = q.or(await sharedOwnerFilter(ids,user.id,true));
-      } else if (role === "tl" && user) {
-        const { data: myExecs } = await supabase
-          .from("user_roles").select("user_id")
-          .eq("reports_to", user.id).eq("role", "executive");
-        const execIds = (myExecs || []).map((r: UserIdRow) => r.user_id);
-        q = q.or(await sharedOwnerFilter([user.id,...execIds],user.id,true));
-      } else if (role === "manager" && showroomIds.length > 0) {
-        const { data: teamRoles } = await supabase
-          .from("user_roles").select("user_id").in("showroom_id", showroomIds);
-        const teamIds = (teamRoles || []).map((r: UserIdRow) => r.user_id);
-        if (teamIds.length > 0) q = q.or(await sharedOwnerFilter(teamIds,user!.id,true));
-      }
-
-      return fetchAllRows<{id:string;name:string;address:string|null;city:string|null}>((from,to) => q.order("id").range(from,to) as any);
-    },
-  });
-
-  const { data: partners = [] } = useQuery({
-    queryKey: ["partners-list", user?.id, role],
-    queryFn: async () => {
-      let q = supabase.from("partners").select("id, name, address, city");
-
-      if (role === "executive" && user) {
-        const ids = [user.id, ...(reportsTo ? [reportsTo] : [])];
-        q = q.or(`created_by.in.(${ids.join(",")}),secondary_owner_id.eq.${user.id}`);
-      } else if (role === "tl" && user) {
-        const { data: myExecs } = await supabase
-          .from("user_roles").select("user_id")
-          .eq("reports_to", user.id).eq("role", "executive");
-        const execIds = (myExecs || []).map((r: UserIdRow) => r.user_id);
-        q = q.or(`created_by.in.(${[user.id, ...execIds].join(",")}),secondary_owner_id.eq.${user.id}`);
-      } else if (role === "manager" && showroomIds.length > 0) {
-        const { data: teamRoles } = await supabase
-          .from("user_roles").select("user_id").in("showroom_id", showroomIds);
-        const teamIds = (teamRoles || []).map((r: UserIdRow) => r.user_id);
-        if (teamIds.length > 0) q = q.or(`created_by.in.(${teamIds.join(",")}),secondary_owner_id.eq.${user!.id}`);
-      }
-
-      return fetchAllRows<{id:string;name:string;address:string|null;city:string|null}>((from,to) => q.order("id").range(from,to) as any);
-    },
+  const clientsQuery = useQuery({
+    queryKey: ["clients", user?.id, role, effectiveShowrooms, "visit-options", reportsTo],
+    queryFn: () => loadVisitEntities("clients"),
     enabled: !!user,
   });
+  const partnersQuery = useQuery({
+    queryKey: ["partners", user?.id, role, effectiveShowrooms, "visit-options", reportsTo],
+    queryFn: () => loadVisitEntities("partners"),
+    enabled: !!user,
+  });
+  const clients = clientsQuery.data || [];
+  const partners = partnersQuery.data || [];
+  const ownerIds = [...new Set([...clients, ...partners].flatMap(record =>
+    [record.created_by, record.secondary_owner_id].filter((id): id is string => !!id)))].sort();
+  const ownersQuery = useQuery({
+    queryKey: ["visit-record-owners", user?.id, role, effectiveShowrooms, ownerIds],
+    queryFn: () => loadEmployeeNames(ownerIds),
+    enabled: ownerIds.length > 0,
+  });
 
-  const { data: showrooms = [] } = useQuery({
+  const showroomsQuery = useQuery({
     queryKey: ["showrooms-list"],
     queryFn: async () => {
       const { data, error } = await supabase.from("showrooms").select("*").order("name");
@@ -288,6 +268,7 @@ const Visits = () => {
       return data || [];
     },
   });
+  const showrooms = showroomsQuery.data || [];
 
   const userShowroomName = useMemo(() => {
     const s = showrooms.find((item) => item.id === showroomId);
@@ -306,6 +287,45 @@ const Visits = () => {
     }
     return showrooms;
   }, [showrooms, userShowroomName, role]);
+
+  const isRecordVisit = form.visit_with_type === "client" || form.visit_with_type === "partner";
+  const entityQuery = form.visit_with_type === "client" ? clientsQuery
+    : form.visit_with_type === "partner" ? partnersQuery : showroomsQuery;
+  const entities: VisitEntity[] = form.visit_with_type === "client" ? clients
+    : form.visit_with_type === "partner" ? partners : filteredShowrooms;
+  const selectedEntityId = form.visit_with_type === "client" ? form.client_id
+    : form.visit_with_type === "partner" ? form.partner_id : form.showroom_id;
+  const selectedEntity = entities.find(entity => entity.id === selectedEntityId);
+  const visibleEntities = entities.filter(entity => matchesRecordSearch(entity, entitySearch)
+    && (!isRecordVisit || matchesRecordScope(entity, recordScope, user?.id)))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const pendingPlanLink = (searchParams.get("visit_with_type") === "client" && !!searchParams.get("client_id"))
+    || (searchParams.get("visit_with_type") === "partner" && !!searchParams.get("partner_id"));
+
+  // Resolve direct planning links only after the permitted records have loaded.
+  useEffect(() => {
+    const type = searchParams.get("visit_with_type");
+    const id = type === "client" ? searchParams.get("client_id") : type === "partner" ? searchParams.get("partner_id") : null;
+    if (!id && searchParams.get("action") !== "new") return;
+    setDialogOpen(true);
+    if (id && (type === "client" || type === "partner")) {
+      setForm(previous => ({ ...previous, visit_with_type: type }));
+      const query = type === "client" ? clientsQuery : partnersQuery;
+      if (!query.isSuccess) return;
+      const record = query.data.find(item => item.id === id);
+      setPlanningSelectionError(record ? "" : "This record is no longer available to your account. Select another record.");
+      setForm(previous => ({ ...previous, visit_with_type: type,
+        client_id: type === "client" && record ? record.id : "",
+        partner_id: type === "partner" && record ? record.id : "",
+        showroom_id: "", address: record?.address || record?.city || "", purpose_id: "" }));
+    }
+    setEntitySearch("");
+    setEntityPickerOpen(false);
+    setRecordScope("all");
+    const next = new URLSearchParams(searchParams);
+    ["action", "client_id", "partner_id", "visit_with_type"].forEach(key => next.delete(key));
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams, clientsQuery.isSuccess, clientsQuery.data, partnersQuery.isSuccess, partnersQuery.data]);
 
   // Fetch same-showroom colleagues via SECURITY DEFINER RPC (bypasses RLS on profiles)
   const { data: colleagues = [] } = useQuery({
@@ -354,6 +374,10 @@ const Visits = () => {
 
   const createVisit = useMutation({
     mutationFn: async () => {
+      if (pendingPlanLink || planningSelectionError) throw new Error("Select an available client or partner before saving.");
+      if (isRecordVisit && selectedEntityId && (!entityQuery.isSuccess || !selectedEntity)) {
+        throw new Error("The selected record could not be loaded. Retry or select another record.");
+      }
       const isDayEnded = await checkIfDayEnded(form.visit_date);
       if (isDayEnded) {
         throw new Error("This day has already been marked ended. Visits cannot be added.");
@@ -400,8 +424,13 @@ const Visits = () => {
 
   const markDone = useMutation({
     mutationFn: async (visitId: string) => {
-      const { data: visit } = await supabase.from("visits").select("visit_date").eq("id", visitId).single();
-      if (!visit) throw new Error("Visit not found");
+      if (!user) throw new Error("Sign in before completing a visit.");
+      const { data: visit, error: visitError } = await supabase.from("visits")
+        .select("visit_date, created_by, status").eq("id", visitId).eq("created_by", user.id).single();
+      if (visitError) throw visitError;
+      if (!visit || visit.created_by !== user.id || !isToday(parseISO(visit.visit_date)) || !["planned", "in_progress"].includes(visit.status)) {
+        throw new Error("Only your own pending visits for today can be marked done.");
+      }
       const isDayEnded = await checkIfDayEnded(visit.visit_date);
       if (isDayEnded) {
         throw new Error("This day has already been marked ended. Visits cannot be modified.");
@@ -414,28 +443,29 @@ const Visits = () => {
       setGpsError("");
       let gpsLat: number;
       let gpsLng: number;
+      let gpsAccuracy: number | null;
       try {
-        const getGps = () => new Promise<GeolocationPosition>((resolve, reject) =>
-          navigator.geolocation.getCurrentPosition(resolve, reject, {
-            timeout: 20000,
-            enableHighAccuracy: true,
-            maximumAge: 0, // Never use cached GPS — always get a fresh fix
-          })
-        );
-        let pos: GeolocationPosition;
-        try {
-          pos = await getGps();
-        } catch {
-          // Retry once — sometimes first attempt fails on mobile due to GPS warmup
-          pos = await getGps();
-        }
+        const pos = await freshPunchPosition();
         gpsLat = pos.coords.latitude;
         gpsLng = pos.coords.longitude;
+        gpsAccuracy = punchAccuracy(pos.coords.accuracy);
       } catch {
         setGpsLoading(false);
         throw new Error("GPS location is required. Please enable location access, move to an open area, and try again.");
       }
       setGpsLoading(false);
+
+      const saveCompletion = async (completion: Database["public"]["Tables"]["visits"]["Update"]) => {
+        const update = (payload: typeof completion) => supabase.from("visits").update(payload)
+          .eq("id", visitId).eq("created_by", user.id).eq("visit_date", visit.visit_date)
+          .in("status", ["planned", "in_progress"]).select("id");
+        const { data: saved, error } = await withPunchMetadataFallback(
+          () => update({ ...completion, completion_accuracy_m: gpsAccuracy }),
+          () => update(completion),
+        );
+        if (error) throw error;
+        if (!saved?.length) throw new Error("Visit completion was not saved. It may already be completed or changed. Refresh and try again.");
+      };
 
       const actualAddress = await resolveVisitAddress(gpsLat!, gpsLng!);
       let photoPath: string | null = null;
@@ -488,7 +518,7 @@ const Visits = () => {
       // ─── Pooled Passenger: skip conveyance ───
       const { data: visitForMode } = await supabase.from("visits").select("travel_mode, pooled_with_user_id").eq("id", visitId).single();
       if (visitForMode?.travel_mode === "pooled") {
-        const { error } = await supabase.from("visits").update({
+        const completion = {
           status: "done" as VisitStatus,
           remarks,
           photo_url: photoPath,
@@ -496,23 +526,23 @@ const Visits = () => {
           gps_longitude: gpsLng,
           actual_address: actualAddress,
           done_at: new Date().toISOString(),
-        }).eq("id", visitId);
-        if (error) throw error;
+        };
+        await saveCompletion(completion);
         toast.success("Visit marked done! (No conveyance — pooled trip)");
         return null;
       }
 
       const doneAt = new Date().toISOString();
-      const { error } = await supabase.from("visits").update({
+      const completion = {
         status: "done" as VisitStatus,
         remarks,
         photo_url: photoPath,
         gps_latitude: gpsLat,
         gps_longitude: gpsLng,
-          actual_address: actualAddress,
+        actual_address: actualAddress,
         done_at: doneAt,
-      }).eq("id", visitId);
-      if (error) throw error;
+      };
+      await saveCompletion(completion);
 
       let convResult = null;
       if (fromLat != null && fromLng != null && fromTime && profile?.conveyance_type) {
@@ -611,23 +641,37 @@ const Visits = () => {
 
   const checkIn = useMutation({
     mutationFn: async (visitId: string) => {
-      const { data: visit } = await supabase.from("visits").select("visit_date").eq("id", visitId).single();
-      if (!visit) throw new Error("Visit not found");
+      if (!user) throw new Error("Sign in before checking in.");
+      const { data: visit, error: visitError } = await supabase.from("visits")
+        .select("visit_date, created_by, status, check_in_at").eq("id", visitId).eq("created_by", user.id).single();
+      if (visitError) throw visitError;
+      if (!visit || visit.created_by !== user.id || !isToday(parseISO(visit.visit_date)) || visit.status !== "planned") {
+        throw new Error("Only your own planned visits for today can be checked in.");
+      }
+      if (visit.check_in_at) throw new Error("Arrival is already recorded for this visit. Refresh to see it.");
       const isDayEnded = await checkIfDayEnded(visit.visit_date);
       if (isDayEnded) {
         throw new Error("This day has already been marked ended. Visits cannot be checked in.");
       }
 
-      const pos = await new Promise<GeolocationPosition>((resolve, reject) =>
-        navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 15000, enableHighAccuracy: true })
-      );
-      const { error } = await supabase.from("visits").update({
+      const pos = await freshPunchPosition();
+      const arrivedAt = new Date().toISOString();
+      const arrivalAddress = await resolveVisitAddress(pos.coords.latitude, pos.coords.longitude);
+      const arrival = {
         status: "in_progress" as VisitStatus,
-        check_in_at: new Date().toISOString(),
+        check_in_at: arrivedAt,
         check_in_lat: pos.coords.latitude,
         check_in_lng: pos.coords.longitude,
-      }).eq("id", visitId);
+      };
+      const saveArrival = (payload: typeof arrival) => supabase.from("visits").update(payload)
+        .eq("id", visitId).eq("created_by", user.id).eq("visit_date", visit.visit_date)
+        .eq("status", "planned").is("check_in_at", null).select("id");
+      const { data: saved, error } = await withPunchMetadataFallback(
+        () => saveArrival({ ...arrival, check_in_address: arrivalAddress, check_in_accuracy_m: punchAccuracy(pos.coords.accuracy) } as typeof arrival),
+        () => saveArrival(arrival),
+      );
       if (error) throw error;
+      if (!saved?.length) throw new Error("Arrival was not saved. This visit may already be checked in or changed. Refresh and try again.");
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["visits"] });
@@ -661,6 +705,7 @@ const Visits = () => {
   });
 
   const handleSelectEntity = (id: string) => {
+    setPlanningSelectionError("");
     if (form.visit_with_type === "client" || form.visit_with_type === "home") {
       const c = clients.find((x) => x.id === id);
       setForm({ ...form, client_id: id, partner_id: "", showroom_id: "", address: c?.address || c?.city || "" });
@@ -737,18 +782,38 @@ const Visits = () => {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold">Visits</h1>
-        <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <Dialog open={dialogOpen} onOpenChange={open => {
+          setDialogOpen(open);
+          setEntitySearch("");
+          setEntityPickerOpen(false);
+          if (!open && pendingPlanLink) {
+            const next = new URLSearchParams(searchParams);
+            ["action", "client_id", "partner_id", "visit_with_type"].forEach(key => next.delete(key));
+            setSearchParams(next, { replace: true });
+          }
+        }}>
           <DialogTrigger asChild>
             <Button size="sm"><Plus className="mr-1 h-4 w-4" />Plan Visit</Button>
           </DialogTrigger>
-          <DialogContent className="bg-popover">
-            <DialogHeader><DialogTitle>Plan Visit</DialogTitle></DialogHeader>
+          <DialogContent className="bg-popover max-h-[90dvh] overflow-y-auto">
+            <DialogHeader><DialogTitle>Plan Visit</DialogTitle><DialogDescription>Select a destination and enter your visit details.</DialogDescription></DialogHeader>
             <form onSubmit={(e) => { e.preventDefault(); if (!canPlanDate(form.visit_date)) { toast.error("You cannot plan visits for past dates"); return; } createVisit.mutate(); }} className="space-y-3">
               <div className="space-y-1"><Label>Visit Date</Label><Input type="date" min={todayStr} value={form.visit_date} onChange={(e) => setForm({ ...form, visit_date: e.target.value })} required /></div>
               <div className="space-y-1">
                 <Label>Visit With</Label>
-                <Select value={form.visit_with_type} onValueChange={(v) => setForm({ ...form, visit_with_type: v as VisitWithType, client_id: "", partner_id: "", showroom_id: "", address: "", purpose_id: "" })}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
+                <Select value={form.visit_with_type} onValueChange={v => {
+                  setForm({ ...form, visit_with_type: v as VisitWithType, client_id: "", partner_id: "", showroom_id: "", address: "", purpose_id: "" });
+                  setEntitySearch("");
+                  setEntityPickerOpen(false);
+                  setPlanningSelectionError("");
+                  setRecordScope("all");
+                  if (pendingPlanLink) {
+                    const next = new URLSearchParams(searchParams);
+                    ["action", "client_id", "partner_id", "visit_with_type"].forEach(key => next.delete(key));
+                    setSearchParams(next, { replace: true });
+                  }
+                }}>
+                  <SelectTrigger aria-label="Visit With"><SelectValue /></SelectTrigger>
                   <SelectContent className="bg-popover">
                     <SelectItem value="client">Client</SelectItem>
                     <SelectItem value="partner">Partner</SelectItem>
@@ -768,46 +833,50 @@ const Visits = () => {
                       ? "Select Partner"
                       : "Select Showroom"}
                   </Label>
+                  {isRecordVisit && canFilterTeam && <RecordScopeFilter value={recordScope} onChange={setRecordScope} />}
+                  {planningSelectionError && <p role="alert" className="text-sm text-destructive">{planningSelectionError}</p>}
+                  {entityQuery.isError && <div role="alert" className="space-y-2 text-sm text-destructive">
+                    <p>Could not load {form.visit_with_type === "showroom" ? "showrooms" : `${form.visit_with_type}s`}. Please try again.</p>
+                    <Button type="button" size="sm" variant="outline" onClick={() => entityQuery.refetch()}>Retry</Button>
+                  </div>}
                   <div className="relative">
                     {/* Trigger button */}
                     <button
                       type="button"
+                      aria-label={`Select ${form.visit_with_type}`}
+                      aria-expanded={entityPickerOpen}
+                      aria-controls="visit-entity-options"
                       onClick={() => setEntityPickerOpen(o => !o)}
                       className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg border border-input bg-background text-sm transition-colors hover:bg-accent"
                     >
-                      <span className={`truncate ${
-                        (form.visit_with_type === "client" ? form.client_id : form.visit_with_type === "partner" ? form.partner_id : form.showroom_id)
+                      <span className={`min-w-0 text-left whitespace-normal ${
+                        selectedEntityId
                           ? "text-foreground font-medium"
                           : "text-muted-foreground"
                       }`}>
-                        {form.visit_with_type === "client"
-                          ? (form.client_id ? [clients.find(e => e.id === form.client_id)?.name, clients.find(e => e.id === form.client_id)?.address, clients.find(e => e.id === form.client_id)?.city].filter(Boolean).join(" — ") : "Select client...")
-                          : form.visit_with_type === "partner"
-                          ? (form.partner_id ? partners.find(e => e.id === form.partner_id)?.name : "Select partner...")
-                          : (form.showroom_id ? filteredShowrooms.find(e => e.id === form.showroom_id)?.name : "Select showroom...")}
+                        {selectedEntity ? [selectedEntity.name, selectedEntity.address, selectedEntity.city, selectedEntity.mobile].filter(Boolean).join(" — ")
+                          : entityQuery.isPending ? "Loading destinations…" : `Select ${form.visit_with_type}...`}
                       </span>
                       <div className="flex items-center gap-1.5 shrink-0 ml-2">
-                        {(form.visit_with_type === "client" ? form.client_id : form.visit_with_type === "partner" ? form.partner_id : form.showroom_id) && (
-                          <span
-                            role="button"
-                            onClick={e => { e.stopPropagation(); setForm({ ...form, client_id: "", partner_id: "", showroom_id: "", address: "" }); setEntityPickerOpen(false); }}
-                            className="text-muted-foreground hover:text-destructive text-xs font-bold px-1"
-                          >✕</span>
-                        )}
                         <ChevronDown className={`h-4 w-4 text-muted-foreground transition-transform duration-200 ${entityPickerOpen ? "rotate-180" : ""}`} />
                       </div>
                     </button>
+                    {selectedEntityId && <Button type="button" variant="ghost" size="sm" onClick={() => {
+                      setForm({ ...form, client_id: "", partner_id: "", showroom_id: "", address: "" });
+                      setEntitySearch(""); setPlanningSelectionError(""); setEntityPickerOpen(false);
+                    }}>Clear selection</Button>}
 
                     {/* Dropdown panel */}
                     {entityPickerOpen && (
-                      <div className="absolute left-0 right-0 top-full mt-1 z-50 rounded-lg border border-border bg-popover shadow-xl overflow-hidden">
+                      <div id="visit-entity-options" className="mt-1 rounded-lg border border-border bg-popover overflow-hidden">
                         {/* Search */}
                         <div className="flex items-center gap-2 px-3 py-2 border-b border-border bg-muted/30">
                           <Search className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
                           <input
                             type="text"
                             autoFocus
-                            placeholder={`Search...`}
+                            aria-label="Search visit destination"
+                            placeholder="Search name, mobile, address or city..."
                             value={entitySearch}
                             onChange={e => setEntitySearch(e.target.value)}
                             className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground text-foreground"
@@ -818,11 +887,9 @@ const Visits = () => {
                         </div>
                         {/* List */}
                         <div className="overflow-y-auto" style={{ maxHeight: "200px" }}>
-                          {(form.visit_with_type === "client" ? clients : form.visit_with_type === "partner" ? partners : filteredShowrooms)
-                            .filter(e => [e.name, "address" in e ? e.address : "", e.city].filter(Boolean).join(" ").toLowerCase().includes(entitySearch.toLowerCase().trim()))
-                            .map(e => {
-                              const currentId = form.visit_with_type === "client" ? form.client_id : form.visit_with_type === "partner" ? form.partner_id : form.showroom_id;
-                              const isSelected = currentId === e.id;
+                          {entityQuery.isPending && <p role="status" className="p-4 text-sm text-muted-foreground">Loading destinations…</p>}
+                          {entityQuery.isSuccess && visibleEntities.map(e => {
+                              const isSelected = selectedEntityId === e.id;
                               return (
                                 <button
                                   key={e.id}
@@ -838,12 +905,17 @@ const Visits = () => {
                                       : "hover:bg-accent text-foreground"}`}
                                 >
                                   {isSelected && <span className="text-primary text-xs">✓</span>}
-                                  <span className="min-w-0"><span className="block font-medium">{e.name}</span><span className="block text-xs text-muted-foreground whitespace-normal">{["address" in e ? e.address : "", e.city].filter(Boolean).join(", ")}</span></span>
+                                  <span className="min-w-0">
+                                    <span className="block font-medium">{e.name}</span>
+                                    <span className="block text-xs text-muted-foreground whitespace-normal">{[e.address, e.city].filter(Boolean).join(", ")}</span>
+                                    {e.mobile && <span className="block text-xs text-muted-foreground">{e.mobile}</span>}
+                                    {e.created_by && <span className="block text-xs text-muted-foreground">Owner · {ownersQuery.data?.names[e.created_by] || (e.created_by === user?.id ? "You" : unavailableEmployeeName(e.created_by))}</span>}
+                                    {e.secondary_owner_id && <span className="block text-xs text-muted-foreground">Secondary owner · {ownersQuery.data?.names[e.secondary_owner_id] || (e.secondary_owner_id === user?.id ? "You" : unavailableEmployeeName(e.secondary_owner_id))}</span>}
+                                  </span>
                                 </button>
                               );
                             })}
-                          {(form.visit_with_type === "client" ? clients : form.visit_with_type === "partner" ? partners : filteredShowrooms)
-                            .filter(e => [e.name, "address" in e ? e.address : "", e.city].filter(Boolean).join(" ").toLowerCase().includes(entitySearch.toLowerCase().trim())).length === 0 && (
+                          {entityQuery.isSuccess && visibleEntities.length === 0 && (
                             <p className="text-center text-xs text-muted-foreground py-5">No results found</p>
                           )}
                         </div>
@@ -865,7 +937,7 @@ const Visits = () => {
               <div className="space-y-1">
                 <Label>Purpose</Label>
                 {form.visit_with_type === 'showroom' ? <Input aria-label="Showroom visit purpose / remark" required placeholder="Describe the reason for this showroom visit" value={showroomPurpose} onChange={event=>setShowroomPurpose(event.target.value)} /> : <Select value={form.purpose_id} onValueChange={(v) => setForm({ ...form, purpose_id: v })} required>
-                  <SelectTrigger><SelectValue placeholder="Select purpose..." /></SelectTrigger>
+                  <SelectTrigger aria-label="Purpose"><SelectValue placeholder="Select purpose..." /></SelectTrigger>
                   <SelectContent className="bg-popover">
                     {purposes.map((p) => (
                       <SelectItem key={p.id} value={p.id}>{p.purpose_name}</SelectItem>
@@ -922,11 +994,22 @@ const Visits = () => {
                   </div>
                 )}
               </div>
-              <Button type="submit" className="w-full" disabled={createVisit.isPending}>Save Visit</Button>
+              <Button type="submit" className="w-full" disabled={createVisit.isPending || pendingPlanLink || !!planningSelectionError || (isRecordVisit && !!selectedEntityId && (!entityQuery.isSuccess || !selectedEntity))}>Save Visit</Button>
             </form>
           </DialogContent>
         </Dialog>
       </div>
+
+      <details className="rounded-xl border border-border bg-muted/30 px-4 py-3 text-sm">
+        <summary className="cursor-pointer font-medium">How to record a visit</summary>
+        <ol className="mt-3 list-decimal space-y-2 pl-5 text-muted-foreground">
+          <li><span className="font-medium text-foreground">Plan Visit:</span> Book the date, destination and purpose. Saving creates a planned visit.</li>
+          <li><span className="font-medium text-foreground">Start Day:</span> Start your duty day when work begins.</li>
+          <li><span className="font-medium text-foreground">Check In:</span> Tap when you arrive at the visit location to record arrival time and GPS.</li>
+          <li><span className="font-medium text-foreground">Mark Done:</span> Complete the visit while still at the site, when the meeting ends. Add remarks; completion time and GPS are recorded separately from arrival.</li>
+          <li><span className="font-medium text-foreground">End Day:</span> Tap only when your duty day is finished.</li>
+        </ol>
+      </details>
 
       <Dialog open={!!conveyanceModalInfo} onOpenChange={(open) => !open && setConveyanceModalInfo(null)}>
         <DialogContent className="bg-popover sm:max-w-md">
@@ -1054,6 +1137,9 @@ const Visits = () => {
                             </div>
                           )}
                           <p className="text-xs font-medium">Purpose: {v.purpose}</p>
+                          {v.status === "done" && !(v as VisitRow).check_in_at && (
+                            <p className="text-xs font-medium text-amber-700 dark:text-amber-300">Arrival not recorded — completion only.</p>
+                          )}
                           {v.visit_with_type === 'showroom' && v.created_by === user?.id && ['planned','in_progress'].includes(v.status) && <VisitPurposeEditor id={v.id} purpose={v.purpose} beforeSave={async () => {
                             if (await checkIfDayEnded(v.visit_date)) throw new Error('This day has already been marked ended. Visits cannot be modified.');
                           }} />}
@@ -1067,12 +1153,12 @@ const Visits = () => {
                         {((v.status as string) === "planned" || (v.status as string) === "in_progress") && (
                           <div className="flex gap-2 mt-3 flex-wrap">
                             {/* Check In — capture arrival time */}
-                            {(v.status as string) === "planned" && isToday(parseISO(v.visit_date)) && !(v as VisitRow).check_in_at && (
+                            {v.created_by === user?.id && (v.status as string) === "planned" && isToday(parseISO(v.visit_date)) && !(v as VisitRow).check_in_at && (
                               <Button size="sm" variant="outline" className="border-green-600/50 text-green-400 hover:bg-green-900/20" onClick={() => checkIn.mutate(v.id)} disabled={checkIn.isPending}>
                                 📍 Check In
                               </Button>
                             )}
-                            {((v.status as string) === "planned" || (v.status as string) === "in_progress") && isToday(parseISO(v.visit_date)) && (
+                            {v.created_by === user?.id && ((v.status as string) === "planned" || (v.status as string) === "in_progress") && isToday(parseISO(v.visit_date)) && (
                               <Button size="sm" onClick={() => setDoneDialogId(v.id)}>Mark Done</Button>
                             )}
                             {(v.status as string) === "planned" && (
@@ -1121,7 +1207,12 @@ const Visits = () => {
       {/* Done dialog — GPS mandatory */}
       <Dialog open={!!doneDialogId} onOpenChange={() => { setDoneDialogId(null); setGpsError(""); }}>
         <DialogContent className="bg-popover">
-          <DialogHeader><DialogTitle>Mark Visit Done</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle>Mark Visit Done</DialogTitle><DialogDescription>Record the completion time and your current GPS location.</DialogDescription></DialogHeader>
+          {doneDialogId && !visits.find(visit => visit.id === doneDialogId)?.check_in_at && (
+            <p className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-200">
+              Arrival is not recorded for this visit. Mark Done records completion only; it does not add an arrival time.
+            </p>
+          )}
           <form onSubmit={(e) => { e.preventDefault(); if (doneDialogId) markDone.mutate(doneDialogId); }} className="space-y-3">
             <div className="space-y-1"><Label>Remarks *</Label><Textarea value={remarks} onChange={(e) => setRemarks(e.target.value)} required /></div>
             <div className="space-y-1">

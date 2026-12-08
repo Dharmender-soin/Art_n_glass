@@ -1,0 +1,16 @@
+ART N GLASS - PUNCHING REPORT RELEASE - 8 DECEMBER 2026
+
+Deployment order:
+1. Open the Art N Glass Supabase project (khuqshdbpmuolyarhuud). Run 01-punch-location-update.sql in its SQL Editor. This adds address/accuracy columns and a new authenticated End Day RPC while retaining the older API. If its prerequisite check fails, stop and report the error.
+2. Run 02-verify-punch-update.sql. All three readiness columns should return true.
+3. Deploy the tested frontend code to Vercel through the normal Git release. Git push/deployment is not performed in this local handover.
+4. Install ArtNGlass-1.5-2026-12-08.apk as Update over the existing app. Package and signing are checked against the available earlier APKs.
+5. Open Reports > Employee DSR, select employee/month and check Day Start/End, first visit check-in, previous recorded location with sample age, and separate planned/actual Visit In/Out locations. Print uses landscape A4 with map links.
+
+Included: actual attendance and visit GPS address/accuracy; fallback coordinates/map when address lookup is unavailable; missing punch flags; attendance-only days; Start-to-first-arrival elapsed time; recorded duty-period evidence; tracking stops at attendance End Day even without a return conveyance entry; own-visit punch guards; in-app employee instructions.
+
+No historical arrival time/location is invented. Previous known location is an earlier saved point with timestamp and age, not proof of continuous presence or work. Legacy rows without actual GPS remain Not recorded. Optional metadata writes retain basic GPS compatibility until the additive SQL is applied.
+
+Pending client policy: duty start/grace/first-visit deadline, compulsory Check In and exception approvals, alert recipients/timing. Current flow flags missing arrival without hard-blocking completion. No new automatic Late rules or alert delivery is enabled.
+
+Verification: 121 relevant tests passed across attendance/GPS/report/visit/ownership regression suites, application TypeScript check and production web/Android builds. No live production employee record was changed and no WhatsApp message sent by this release task.

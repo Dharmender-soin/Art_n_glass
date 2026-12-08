@@ -199,6 +199,10 @@ export type Database = {
       }
       daily_attendance: {
         Row: {
+          check_in_address: string | null
+          check_in_accuracy_m: number | null
+          end_address: string | null
+          end_accuracy_m: number | null
           ended_at: string | null
           end_latitude: number | null
           end_longitude: number | null
@@ -210,6 +214,10 @@ export type Database = {
           user_id: string
         }
         Insert: {
+          check_in_address?: string | null
+          check_in_accuracy_m?: number | null
+          end_address?: string | null
+          end_accuracy_m?: number | null
           ended_at?: string | null
           end_latitude?: number | null
           end_longitude?: number | null
@@ -221,6 +229,10 @@ export type Database = {
           user_id: string
         }
         Update: {
+          check_in_address?: string | null
+          check_in_accuracy_m?: number | null
+          end_address?: string | null
+          end_accuracy_m?: number | null
           ended_at?: string | null
           end_latitude?: number | null
           end_longitude?: number | null
@@ -646,6 +658,9 @@ export type Database = {
       }
       visits: {
         Row: {
+          check_in_address: string | null
+          check_in_accuracy_m: number | null
+          completion_accuracy_m: number | null
           showroom_id: string | null
           actual_address: string | null
           address: string | null
@@ -674,6 +689,9 @@ export type Database = {
           visit_with_type: Database["public"]["Enums"]["visit_with_type"]
         }
         Insert: {
+          check_in_address?: string | null
+          check_in_accuracy_m?: number | null
+          completion_accuracy_m?: number | null
           showroom_id?: string | null
           actual_address?: string | null
           address?: string | null
@@ -702,6 +720,9 @@ export type Database = {
           visit_with_type: Database["public"]["Enums"]["visit_with_type"]
         }
         Update: {
+          check_in_address?: string | null
+          check_in_accuracy_m?: number | null
+          completion_accuracy_m?: number | null
           showroom_id?: string | null
           actual_address?: string | null
           address?: string | null
@@ -882,6 +903,7 @@ export type Database = {
     Functions: {
       set_wos_execution_status: { Args: { p_id: string; p_status: string }; Returns: undefined }
       end_attendance_day: { Args: { p_date: string; p_lat: number; p_lng: number }; Returns: undefined }
+      end_attendance_day_with_location: { Args: { p_date: string; p_lat: number; p_lng: number; p_address?: string | null; p_accuracy_m?: number | null }; Returns: undefined }
 
       get_employee_display_names: {
         Args: { p_user_ids: string[] }

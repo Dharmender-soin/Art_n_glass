@@ -1,5 +1,9 @@
 import { employeeName } from "@/lib/employeeDisplay";
 import { RecordActions } from "@/components/RecordActions";
+import { getTeamOwnerIds, sharedOwnerFilter } from "@/lib/sharedOwnerScope";
+import { matchesRecordSearch, matchesRecordScope, type RecordScope } from "@/lib/recordSearch";
+import { RecordScopeFilter } from "@/components/RecordScopeFilter";
+import { PlanVisitLink } from "@/components/PlanVisitLink";
 import { useState, useRef } from "react";
 import { suggestClientArchitect } from "@/lib/clientArchitect";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -414,6 +418,7 @@ const PartnerCard = ({
         )}
 
         {/* ── Section 7: Action buttons ── */}
+        <PlanVisitLink kind="partner" id={p.id} />
         <div className="flex items-center gap-2 pt-1 mt-auto border-t border-gray-100 dark:border-white/5">
           <button
             onClick={(e) => { e.stopPropagation(); showClientForm === p.id ? setShowClientForm(null) : openClientForm(p); }}
@@ -521,6 +526,9 @@ const Partners = () => {
   const canDelete = role !== "executive" && role !== "tl";
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
+  const [recordScope, setRecordScope] = useState<RecordScope>("all");
+  const canFilterTeam = ["manager", "tl", "admin", "md"].includes(role || "");
+  const effectiveShowrooms = [...new Set([...showroomIds, ...(showroomId ? [showroomId] : [])])];
   const [filterCity, setFilterCity] = useState("");
   const [filterType, setFilterType] = useState<string>("");
   const [filterExecutive, setFilterExecutive] = useState<string>("all");
@@ -548,7 +556,7 @@ const Partners = () => {
   const currentOwnerName = employeeName(teamMembers.find((member) => member.user_id === user?.id)?.full_name) || employeeName(user?.user_metadata?.full_name) || "Current user";
 
   const { data: executivesList = [] } = useQuery({
-    queryKey: ["executives-list-partners"],
+    queryKey: ["executives-list-partners", user?.id, role, effectiveShowrooms],
     queryFn: async () => {
       const { data, error } = await supabase.from("profiles").select("user_id, full_name").order("full_name");
       if (error) throw error;
@@ -556,39 +564,15 @@ const Partners = () => {
     },
   });
 
-  const { data: partners = [], isLoading, error: partnersError } = useQuery({
-    queryKey: ["partners", user?.id, role],
+  const { data: partners = [], isLoading, error: partnersError, refetch: refetchPartners } = useQuery({
+    queryKey: ["partners", user?.id, role, effectiveShowrooms],
+    enabled: !!user,
     queryFn: async () => {
-      let creatorIdsFilter: string[] | null = null;
-
-      if (role === "executive" && user) {
-        // Shared-record visibility is enforced by RLS.
-
-      } else if (role === "tl" && user) {
-        const { data: myExecs } = await supabase
-          .from("user_roles")
-          .select("user_id")
-          .eq("reports_to", user.id)
-          .eq("role", "executive");
-        const execIds = (myExecs || []).map((r: { user_id: string }) => r.user_id);
-        creatorIdsFilter = [user.id, ...execIds];
-
-      } else if (role === "manager") {
-        const effectiveShowrooms = [...new Set([...showroomIds, ...(showroomId ? [showroomId] : [])])];
-        if (effectiveShowrooms.length > 0) {
-          const { data: teamRoles } = await supabase
-            .from("user_roles")
-            .select("user_id")
-            .in("showroom_id", effectiveShowrooms);
-          const teamIds = (teamRoles || []).map((r: { user_id: string }) => r.user_id);
-          creatorIdsFilter = teamIds;
-        }
-      }
-      // MD / Admin: no filter
-
+      const creatorIdsFilter = await getTeamOwnerIds(user!.id, role, effectiveShowrooms);
+      const ownerFilter = creatorIdsFilter ? await sharedOwnerFilter(creatorIdsFilter, user!.id) : null;
       const data = await fetchAllRows<any>((from, to) => {
         let q = supabase.from("partners").select("*");
-        if (creatorIdsFilter) q = q.or(`created_by.in.(${creatorIdsFilter.join(",")}),secondary_owner_id.eq.${user!.id}`);
+        if (ownerFilter) q = q.or(ownerFilter);
         return q.order("created_at", { ascending: false }).range(from, to) as any;
       });
 
@@ -685,11 +669,11 @@ const Partners = () => {
   };
 
   const filtered = partners.filter((p) => {
-    const matchSearch = p.name.toLowerCase().includes(search.toLowerCase()) || p.mobile.includes(search);
+    const matchSearch = matchesRecordSearch(p, search);
     const matchCity = !filterCity || p.city?.toLowerCase().includes(filterCity.toLowerCase());
     const matchType = !filterType || filterType === "all" || p.type === filterType;
     const matchExec = !filterExecutive || filterExecutive === "all" || p.created_by === filterExecutive || p.secondary_owner_id === filterExecutive;
-    return matchSearch && matchCity && matchType && matchExec;
+    return matchSearch && matchCity && matchType && matchExec && matchesRecordScope(p, recordScope, user?.id);
   });
 
   const partnerIds = useMemo(() => partners.map(p => p.id), [partners]);
@@ -770,7 +754,7 @@ const Partners = () => {
     },
   });
 
-  const isFiltered = !!(search || (filterType && filterType !== "all") || (filterExecutive && filterExecutive !== "all"));
+  const isFiltered = !!(search || recordScope !== "all" || (filterType && filterType !== "all") || (filterExecutive && filterExecutive !== "all"));
 
   return (
     <div className="space-y-4">
@@ -804,7 +788,7 @@ const Partners = () => {
             className="w-full h-10 pl-9 pr-4 rounded-xl border border-gray-200 dark:border-white/8 bg-white dark:bg-white/[0.03]
                        text-sm text-gray-700 dark:text-white placeholder:text-gray-400 dark:placeholder:text-white/25
                        focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary/40 transition-all"
-            placeholder="Search name or mobile..."
+            placeholder="Search name, mobile, address or city..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -814,6 +798,7 @@ const Partners = () => {
             </button>
           )}
         </div>
+        {canFilterTeam && <RecordScopeFilter value={recordScope} onChange={value => { setRecordScope(value); setFilterExecutive("all"); }} />}
         <Select value={filterType} onValueChange={setFilterType}>
           <SelectTrigger className="w-[130px] h-10 rounded-xl border-gray-200 dark:border-white/8 bg-white dark:bg-white/[0.03] text-sm text-foreground">
             <SelectValue placeholder="All Types" />
@@ -828,10 +813,10 @@ const Partners = () => {
         {role !== "executive" && (
           <Select value={filterExecutive} onValueChange={setFilterExecutive}>
             <SelectTrigger className="w-[160px] h-10 rounded-xl border-gray-200 dark:border-white/8 bg-white dark:bg-white/[0.03] text-sm text-foreground">
-              <SelectValue placeholder="All Executives" />
+              <SelectValue placeholder="All Employees" />
             </SelectTrigger>
             <SelectContent className="bg-popover">
-              <SelectItem value="all">All Executives</SelectItem>
+              <SelectItem value="all">All Employees</SelectItem>
               {executivesList.map((ex) => (
                 <SelectItem key={ex.user_id} value={ex.user_id}>{employeeName(ex.full_name)}</SelectItem>
               ))}
@@ -844,7 +829,8 @@ const Partners = () => {
       {partnersError ? (
         <div className="rounded-2xl border border-red-200 bg-red-50 p-5 text-sm text-red-700 dark:border-red-900/50 dark:bg-red-950/20 dark:text-red-300">
           <p className="font-bold">Partners could not be loaded.</p>
-          <p className="mt-1 text-xs">{partnersError instanceof Error ? partnersError.message : "Please refresh and try again."}</p>
+          <p className="mt-1 text-xs">Please try loading the partners again.</p>
+          <Button variant="outline" size="sm" className="mt-2" onClick={() => refetchPartners()}>Retry</Button>
         </div>
       ) : isLoading ? (
         <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">

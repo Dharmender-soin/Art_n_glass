@@ -63,7 +63,7 @@ export const GlobalLocationTracker = () => {
   });
 
   useBackgroundTracking({
-    active: !!(user?.id && canTrack && attendanceReady && endDayReady && todayAttendance && !endDayRecord),
+    active: !!(user?.id && canTrack && attendanceReady && endDayReady && todayAttendance && !todayAttendance.ended_at && !endDayRecord),
     userId: user?.id,
   });
 

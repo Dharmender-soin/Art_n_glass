@@ -45,6 +45,21 @@ it("does not start tracking while the End Day query has failed", async () => {
   expect(state.tracking.mock.calls.every(call => !call[0].active)).toBe(true);
 });
 
+it("stops immediately when attendance is ended without a conveyance return trip", async () => {
+  const client = await mount();
+  expect(state.tracking).toHaveBeenLastCalledWith({ userId: "staff", active: true });
+  await act(async () => {
+    client.setQueryData(["daily-attendance", "staff", "2026-09-23"], { id: "attendance", ended_at: "2026-09-23T13:00:00Z" });
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(state.tracking).toHaveBeenLastCalledWith({ userId: "staff", active: false });
+  await act(async () => {
+    client.setQueryData(["end-day-record", "staff", "2026-09-23"], null);
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(state.tracking).toHaveBeenLastCalledWith({ userId: "staff", active: false });
+});
+
 it.each(["admin", "md", "accountant"])("never starts GPS for %s", async role => {
   state.role = role; await mount();
   expect(state.tracking).toHaveBeenLastCalledWith({ userId: "staff", active: false });

@@ -1,6 +1,9 @@
 import { employeeName } from "@/lib/employeeDisplay";
 import { RecordActions } from "@/components/RecordActions";
-import { sharedOwnerFilter } from "@/lib/sharedOwnerScope";
+import { getTeamOwnerIds, sharedOwnerFilter } from "@/lib/sharedOwnerScope";
+import { matchesRecordSearch, matchesRecordScope, type RecordScope } from "@/lib/recordSearch";
+import { RecordScopeFilter } from "@/components/RecordScopeFilter";
+import { PlanVisitLink } from "@/components/PlanVisitLink";
 import { SearchablePartnerSelect } from "@/components/SearchablePartnerSelect";
 import { useState, useEffect, useId, useRef } from "react";
 import { suggestClientArchitect } from "@/lib/clientArchitect";
@@ -424,6 +427,7 @@ const ClientCard = ({
         </div>
 
         {/* ── Section 7: Action buttons ── */}
+        <PlanVisitLink kind="client" id={c.id} />
         <div className="grid grid-cols-2 gap-2 pt-2 mt-auto border-t border-gray-100 dark:border-white/5">
           <button
             type="button"
@@ -453,6 +457,9 @@ const Clients = () => {
   const canDelete = role !== "executive" && role !== "tl";
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
+  const [recordScope, setRecordScope] = useState<RecordScope>("all");
+  const canFilterTeam = ["manager", "tl", "admin", "md"].includes(role || "");
+  const effectiveShowrooms = [...new Set([...showroomIds, ...(showroomId ? [showroomId] : [])])];
   const [page, setPage] = useState(1);
   const [filterStatus, setFilterStatus] = useState("");
   const [filterExecutive, setFilterExecutive] = useState<string>("all");
@@ -467,7 +474,7 @@ const Clients = () => {
   const currentOwnerName = employeeName(teamMembers.find((member) => member.user_id === user?.id)?.full_name) || employeeName(user?.user_metadata?.full_name) || "Current user";
 
   const { data: executivesList = [] } = useQuery({
-    queryKey: ["executives-list-clients"],
+    queryKey: ["executives-list-clients", user?.id, role, effectiveShowrooms],
     queryFn: async () => {
       const { data, error } = await supabase.from("profiles").select("user_id, full_name").order("full_name");
       if (error) throw error;
@@ -475,40 +482,11 @@ const Clients = () => {
     },
   });
 
-  const { data: clients = [], isLoading } = useQuery({
-    queryKey: ["clients", user?.id, role],
+  const { data: clients = [], isLoading, error: clientsError, refetch: refetchClients } = useQuery({
+    queryKey: ["clients", user?.id, role, effectiveShowrooms],
+    enabled: !!user,
     queryFn: async () => {
-      let creatorIdsFilter: string[] | null = null;
-
-      if (role === "executive" && user) {
-        // RLS includes both records created by this user and records shared with them.
-
-      } else if (role === "tl" && user) {
-        const { data: myExecs } = await supabase
-          .from("user_roles")
-          .select("user_id")
-          .eq("reports_to", user.id)
-          .eq("role", "executive");
-        const execIds = (myExecs || []).map((r: { user_id: string }) => r.user_id);
-        creatorIdsFilter = [user.id, ...execIds];
-
-      } else if (role === "manager") {
-        const effectiveShowrooms = [...new Set([...showroomIds, ...(showroomId ? [showroomId] : [])])];
-        if (effectiveShowrooms.length > 0) {
-          const { data: teamRoles } = await supabase
-            .from("user_roles")
-            .select("user_id")
-            .in("showroom_id", effectiveShowrooms);
-          const teamIds = (teamRoles || []).map((r: { user_id: string }) => r.user_id);
-          if (teamIds.length > 0) {
-            creatorIdsFilter = teamIds;
-          } else {
-            return [] as Client[];
-          }
-        }
-      }
-      // MD / Admin: no filter
-
+      const creatorIdsFilter = await getTeamOwnerIds(user!.id, role, effectiveShowrooms);
       const ownerFilter = creatorIdsFilter ? await sharedOwnerFilter(creatorIdsFilter, user!.id, true) : null;
       const data = await fetchAllRows<any>((from, to) => {
         let q = supabase.from("clients").select("*, partners(name, type)");
@@ -577,7 +555,7 @@ const Clients = () => {
   });
 
   const { data: partners = [] } = useQuery({
-    queryKey: ["partners", user?.id, role],
+    queryKey: ["partners", user?.id, role, effectiveShowrooms, "client-form-options"],
     queryFn: async () => {
       let q = supabase.from("partners").select("id, name, type, address, city");
 
@@ -817,13 +795,13 @@ const Clients = () => {
   }, [clients]);
 
   const filtered = clients.filter((c) => {
-    const matchSearch = c.name.toLowerCase().includes(search.toLowerCase()) || c.mobile.includes(search);
+    const matchSearch = matchesRecordSearch(c, search);
     const matchStatus = !filterStatus || filterStatus === "all" || c.status === filterStatus;
     const matchExec = !filterExecutive || filterExecutive === "all" || c.created_by === filterExecutive || c.secondary_owner_id === filterExecutive;
     const matchArchitect = !filterArchitect || filterArchitect === "all" || c.architect_name === filterArchitect;
-    return matchSearch && matchStatus && matchExec && matchArchitect;
+    return matchSearch && matchStatus && matchExec && matchArchitect && matchesRecordScope(c, recordScope, user?.id);
   });
-  useEffect(() => setPage(1), [search, filterStatus, filterExecutive, filterArchitect]);
+  useEffect(() => setPage(1), [search, filterStatus, filterExecutive, filterArchitect, recordScope]);
   const pageSize = 48;
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
   const currentPage = Math.min(page, pageCount);
@@ -847,9 +825,10 @@ const Clients = () => {
       <div className="space-y-2">
         <div className="relative w-full">
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input className="pl-9 w-full bg-card" placeholder="Search name or mobile..." value={search} onChange={(e) => setSearch(e.target.value)} />
+          <Input className="pl-9 w-full bg-card" placeholder="Search name, mobile, address or city..." value={search} onChange={(e) => setSearch(e.target.value)} />
         </div>
         <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none">
+          {canFilterTeam && <RecordScopeFilter value={recordScope} onChange={value => { setRecordScope(value); setFilterExecutive("all"); }} />}
           <Select value={filterStatus} onValueChange={setFilterStatus}>
             <SelectTrigger className="w-[120px] shrink-0"><SelectValue placeholder="All Status" /></SelectTrigger>
             <SelectContent className="bg-popover">
@@ -859,9 +838,9 @@ const Clients = () => {
           </Select>
           {executivesList.length > 0 && (
             <Select value={filterExecutive} onValueChange={setFilterExecutive}>
-              <SelectTrigger className="w-[140px] shrink-0"><SelectValue placeholder="All Executives" /></SelectTrigger>
+              <SelectTrigger aria-label="Record owner" className="w-[140px] shrink-0"><SelectValue placeholder="All Employees" /></SelectTrigger>
               <SelectContent className="bg-popover">
-                <SelectItem value="all">All Executives</SelectItem>
+                <SelectItem value="all">All Employees</SelectItem>
                 {executivesList.map((e) => (
                   <SelectItem key={e.user_id} value={e.user_id}>{employeeName(e.full_name)}</SelectItem>
                 ))}
@@ -882,7 +861,12 @@ const Clients = () => {
         </div>
       </div>
 
-      {isLoading ? (
+      {clientsError ? (
+        <div role="alert" className="rounded-lg border border-destructive/30 p-4 text-sm">
+          <p>Clients could not be loaded. Please try again.</p>
+          <Button variant="outline" size="sm" className="mt-2" onClick={() => refetchClients()}>Retry</Button>
+        </div>
+      ) : isLoading ? (
         <p className="text-muted-foreground text-center py-8">Loading...</p>
       ) : filtered.length === 0 ? (
         <p className="text-muted-foreground text-center py-8">No clients found.</p>

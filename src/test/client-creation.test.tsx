@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Clients from "@/pages/Clients";
 import Partners from "@/pages/Partners";
@@ -66,7 +67,7 @@ function renderPage(flow: "clients" | "partners") {
     queries: { retry: false, gcTime: 0 }, mutations: { retry: false },
   } });
   queryClients.push(client);
-  render(<QueryClientProvider client={client}>{flow === "clients" ? <Clients /> : <Partners />}</QueryClientProvider>);
+  render(<QueryClientProvider client={client}><MemoryRouter>{flow === "clients" ? <Clients /> : <Partners />}</MemoryRouter></QueryClientProvider>);
 }
 
 async function openCreate(flow: "clients" | "partners") {

@@ -3,7 +3,7 @@ ART N GLASS - PUNCHING REPORT RELEASE - 8 DECEMBER 2026
 Deployment order:
 1. Open the Art N Glass Supabase project (khuqshdbpmuolyarhuud). Run 01-punch-location-update.sql in its SQL Editor. This adds address/accuracy columns and a new authenticated End Day RPC while retaining the older API. If its prerequisite check fails, stop and report the error.
 2. Run 02-verify-punch-update.sql. All three readiness columns should return true.
-3. Deploy the tested frontend code to Vercel through the normal Git release. Git push/deployment is not performed in this local handover.
+3. Deploy the tested frontend code from Git main through the existing Vercel integration. Confirm the production deployment is Ready before treating the website update as live.
 4. Install ArtNGlass-1.5-2026-12-08.apk as Update over the existing app. Package and signing are checked against the available earlier APKs.
 5. Open Reports > Employee DSR, select employee/month and check Day Start/End, first visit check-in, previous recorded location with sample age, and separate planned/actual Visit In/Out locations. Print uses landscape A4 with map links.
 
